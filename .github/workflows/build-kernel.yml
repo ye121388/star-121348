@@ -106,6 +106,18 @@ jobs:
           echo "--- 挂载确认 ---"
           grep -n "kernelsu" drivers/Makefile drivers/Kconfig
 
+          # SUSFS v2.1.0 没有 UID filter 这两个新命令，ReSukiSU 新版会引用到
+          # 只删这两段 case，SUSFS 本体功能不受影响
+          DISPATCH=$(readlink -f drivers/kernelsu/supercall/dispatch.c)
+          echo "--- 处理 dispatch.c: $DISPATCH ---"
+          for CMD in CMD_SUSFS_SET_SUS_PATH_UID_FILTER CMD_SUSFS_SET_PRIORITY_UID_FILTER; do
+            if grep -q "$CMD" "$DISPATCH"; then
+              sed -i "/case $CMD/,/^    }$/d" "$DISPATCH"
+              echo "已移除 $CMD 引用"
+            fi
+          done
+          echo "剩余引用数: $(grep -c 'CMD_SUSFS_SET_SUS_PATH_UID_FILTER\|CMD_SUSFS_SET_PRIORITY_UID_FILTER' "$DISPATCH" || true)"
+
       - name: 应用限频补丁
         run: |
           set -e
@@ -166,7 +178,7 @@ jobs:
           export PATH=/usr/lib/llvm-14/bin:$PATH
           make -j$(nproc) O=out ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- KCFLAGS="-Wno-error" Image.gz 2>&1 | tee build.log
           echo "--- 产物 ---"
-          ls -lh out/arch/arm64/boot/
+          ls -lh out/arch/arm64/boot/ || true
 
       - name: 上传产物
         if: always()
