@@ -1,23 +1,64 @@
 --- a/drivers/cpufreq/cpufreq.c
 +++ b/drivers/cpufreq/cpufreq.c
-@@ -34,6 +34,16 @@
+@@ -34,6 +34,27 @@
  
  static LIST_HEAD(cpufreq_policy_list);
  
 +/*
-+ * NekoMake: global hard cap (kHz). 0 = disabled.
-+ * Applied to every policy after QoS aggregation, so external requesters
-+ * (msm_performance, perfd, uclamp) can no longer raise the ceiling.
++ * NekoMake: global hard cap (kHz), 0 = disabled.
++ * QoS aggregation lets perfd/msm_performance pin policy->max at the max
++ * frequency, so clamping inside cpufreq_set_policy() never runs. Instead
++ * clamp every frequency handed to the driver, right where it is resolved.
 + */
 +unsigned int cpufreq_hard_cap_max;
 +module_param_named(hard_cap_max, cpufreq_hard_cap_max, uint, 0644);
 +MODULE_PARM_DESC(hard_cap_max,
 +	"Global max freq cap in kHz applied to every policy (0 = disabled)");
 +
++static inline unsigned int cpufreq_hard_cap_limit(struct cpufreq_policy *policy)
++{
++	unsigned int lim = policy->max;
++
++	if (cpufreq_hard_cap_max && lim > cpufreq_hard_cap_max)
++		lim = cpufreq_hard_cap_max;
++
++	return lim;
++}
++
  /* Macros to iterate over CPU policies */
  #define for_each_suitable_policy(__policy, __active)			 \
  	list_for_each_entry(__policy, &cpufreq_policy_list, policy_list) \
-@@ -2482,6 +2492,13 @@
+@@ -542,7 +563,8 @@
+ unsigned int cpufreq_driver_resolve_freq(struct cpufreq_policy *policy,
+ 					 unsigned int target_freq)
+ {
+-	target_freq = clamp_val(target_freq, policy->min, policy->max);
++	target_freq = clamp_val(target_freq, policy->min,
++			     cpufreq_hard_cap_limit(policy));
+ 	policy->cached_target_freq = target_freq;
+ 
+ 	if (cpufreq_driver->target_index) {
+@@ -2099,7 +2121,8 @@
+ 	unsigned int freq;
+ 	int cpu;
+ 
+-	target_freq = clamp_val(target_freq, policy->min, policy->max);
++	target_freq = clamp_val(target_freq, policy->min,
++			     cpufreq_hard_cap_limit(policy));
+ 	freq = cpufreq_driver->fast_switch(policy, target_freq);
+ 
+ 	if (!freq)
+@@ -2213,7 +2236,8 @@
+ 		return -ENODEV;
+ 
+ 	/* Make sure that target_freq is within supported range */
+-	target_freq = clamp_val(target_freq, policy->min, policy->max);
++	target_freq = clamp_val(target_freq, policy->min,
++			     cpufreq_hard_cap_limit(policy));
+ 
+ 	pr_debug("target for CPU %u: %u kHz, relation %u, requested %u kHz\n",
+ 		 policy->cpu, target_freq, relation, old_target_freq);
+@@ -2482,6 +2506,12 @@
  
  	policy->min = new_data.min;
  	policy->max = new_data.max;
@@ -27,7 +68,6 @@
 +		if (policy->min > policy->max)
 +			policy->min = policy->cpuinfo.min_freq;
 +	}
-+
  	trace_cpu_frequency_limits(policy);
  
  	arch_set_max_freq_scale(policy->cpus, policy->max);
