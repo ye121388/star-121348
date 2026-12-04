@@ -45,7 +45,14 @@ jobs:
             curl -L --retry 3 -o /tmp/src/src.zip "$URL"
             ls -lh /tmp/src
             mkdir -p /tmp/k
-            python3 -c "import zipfile,sys;z=zipfile.ZipFile(sys.argv[1]);z.extractall(sys.argv[2]);print('条目',len(z.namelist()))" /tmp/src/src.zip /tmp/k
+            echo "==> 用 unzip 解压（保留软链接与权限位）"
+            unzip -q -o /tmp/src/src.zip -d /tmp/k || echo "unzip 返回非 0，继续检查"
+            CNT_FILES=$(find /tmp/k -type f | wc -l)
+            CNT_LINKS=$(find /tmp/k -type l | wc -l)
+            echo "普通文件 $CNT_FILES 个，软链接 $CNT_LINKS 个"
+            echo "--- 软链抽样验证 ---"
+            find /tmp/k -maxdepth 4 -name "core.h" -type l | head -5
+            find /tmp/k -maxdepth 4 -name "core.h" -type l -exec ls -l {} \; | head -5
             SRC=""
             for m in $(find /tmp/k -maxdepth 4 -name Makefile); do
               if [ -d "$(dirname $m)/arch/arm64" ]; then SRC=$(dirname $m); break; fi
@@ -141,6 +148,10 @@ jobs:
           echo "使用 defconfig: $DEFCONFIG"
           make O=out ARCH=arm64 $DEFCONFIG
           scripts/config --file out/.config --disable HEADERS_INSTALL
+          scripts/config --file out/.config --disable LTO_CLANG
+          scripts/config --file out/.config --disable LTO
+          scripts/config --file out/.config --disable LTO_CLANG_THIN
+          scripts/config --file out/.config --disable THINLTO
           scripts/config --file out/.config --enable KSU
           scripts/config --file out/.config --enable KSU_SUSFS || true
           make O=out ARCH=arm64 olddefconfig
@@ -153,11 +164,12 @@ jobs:
           export ARCH=arm64
           export SUBARCH=arm64
           export PATH=/usr/lib/llvm-14/bin:$PATH
-          make -j$(nproc) O=out ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- Image.gz 2>&1 | tee build.log
+          make -j$(nproc) O=out ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- KCFLAGS="-Wno-error" Image.gz 2>&1 | tee build.log
           echo "--- 产物 ---"
           ls -lh out/arch/arm64/boot/
 
       - name: 上传产物
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: star-kernel-Image
