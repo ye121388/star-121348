@@ -31,19 +31,27 @@ jobs:
             if [ "$TAG" = "none" ] || [ -z "$TAG" ]; then
               echo "仓库里没有源码，也没有指定 Release tag"; exit 1
             fi
-            echo "==> 从 Release $TAG 下载源码包"
-            gh release download "$TAG" --pattern "*.zip" --dir /tmp/src
+            echo "==> Release tag = [$TAG]"
+            API="https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}"
+            curl -sSL -H "Accept: application/vnd.github+json" -H "Authorization: Bearer ${GH_TOKEN}" "$API" -o /tmp/rel.json
+            echo "--- Release 信息 ---"
+            head -c 300 /tmp/rel.json; echo
+            python3 -c "import json;d=json.load(open('/tmp/rel.json'));print('tag=',d.get('tag_name'),'draft=',d.get('draft'),'资产数=',len(d.get('assets',[])));[print('  资产:',a['name'],a['size']) for a in d.get('assets',[])]"
+            echo "==> 下载 zip 资产"
+            mkdir -p /tmp/src
+            URL=$(python3 -c "import json;d=json.load(open('/tmp/rel.json'));A=[a for a in d.get('assets',[]) if a['name'].endswith('.zip') and 'android_kernel' in a['name']];A=A or [a for a in d.get('assets',[]) if a['name'].endswith('.zip')];A=sorted(A,key=lambda x:-x['size']);print(A[0]['browser_download_url'] if A else '')")
+            if [ -z "$URL" ]; then echo "Release 里没有 zip 资产"; exit 1; fi
+            echo "下载: $URL"
+            curl -L --retry 3 -o /tmp/src/src.zip "$URL"
             ls -lh /tmp/src
             mkdir -p /tmp/k
-            for f in /tmp/src/*.zip; do
-              python3 -c "import zipfile,sys;z=zipfile.ZipFile(sys.argv[1]);z.extractall(sys.argv[2]);print('条目',len(z.namelist()))" "$f" /tmp/k
-            done
+            python3 -c "import zipfile,sys;z=zipfile.ZipFile(sys.argv[1]);z.extractall(sys.argv[2]);print('条目',len(z.namelist()))" /tmp/src/src.zip /tmp/k
             SRC=""
-            for m in $(find /tmp/k -maxdepth 3 -name Makefile); do
+            for m in $(find /tmp/k -maxdepth 4 -name Makefile); do
               if [ -d "$(dirname $m)/arch/arm64" ]; then SRC=$(dirname $m); break; fi
             done
             echo "源码根目录: $SRC"
-            [ -n "$SRC" ] || { echo "没找到内核源码根目录"; exit 1; }
+            if [ -z "$SRC" ]; then echo "没找到内核源码根目录"; exit 1; fi
             cp -a "$SRC"/. "$GITHUB_WORKSPACE"/
           fi
           echo "--- 顶层文件 ---"
@@ -77,9 +85,7 @@ jobs:
       - name: 安装工具链
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq clang-14 lld-14 llvm-14 \
-            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
-            build-essential bc bison flex libssl-dev libelf-dev cpio kmod rsync zip
+          sudo apt-get install -y -qq clang-14 lld-14 llvm-14 gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu build-essential bc bison flex libssl-dev libelf-dev cpio kmod rsync zip
           clang --version | head -2
           aarch64-linux-gnu-gcc --version | head -1
 
@@ -107,10 +113,7 @@ jobs:
           export ARCH=arm64
           export SUBARCH=arm64
           export PATH=/usr/lib/llvm-14/bin:$PATH
-          make -j$(nproc) O=out ARCH=arm64 \
-            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE=aarch64-linux-gnu- \
-            Image.gz 2>&1 | tee build.log
+          make -j$(nproc) O=out ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- Image.gz 2>&1 | tee build.log
           echo "--- 产物 ---"
           ls -lh out/arch/arm64/boot/
 
