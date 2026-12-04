@@ -1,26 +1,64 @@
 --- a/drivers/cpufreq/cpufreq.c
 +++ b/drivers/cpufreq/cpufreq.c
-@@ -34,6 +34,27 @@
+@@ -34,6 +34,65 @@
  
  static LIST_HEAD(cpufreq_policy_list);
  
 +/*
-+ * NekoMake: global hard cap (kHz), 0 = disabled.
-+ * QoS aggregation lets perfd/msm_performance pin policy->max at the max
-+ * frequency, so clamping inside cpufreq_set_policy() never runs. Instead
-+ * clamp every frequency handed to the driver, right where it is resolved.
++ * NekoMake: per-cluster hard frequency caps (kHz). 0 = disabled.
++ *
++ * QoS aggregation pins policy->max at the hardware maximum, so clamping in
++ * cpufreq_set_policy() alone never runs. These caps are therefore applied
++ * on every path that hands a frequency to the driver.
++ *
++ * Cluster is identified from cpuinfo.max_freq so the code does not depend
++ * on CPU numbering:
++ *   prime (X1)   ~2841600  -> hard_cap_x1
++ *   gold  (A78)  ~2419200  -> hard_cap_a78
++ *   silver(A510) ~1804800  -> hard_cap_a510
 + */
 +unsigned int cpufreq_hard_cap_max;
 +module_param_named(hard_cap_max, cpufreq_hard_cap_max, uint, 0644);
 +MODULE_PARM_DESC(hard_cap_max,
 +	"Global max freq cap in kHz applied to every policy (0 = disabled)");
 +
++unsigned int cpufreq_hard_cap_x1;
++module_param_named(hard_cap_x1, cpufreq_hard_cap_x1, uint, 0644);
++MODULE_PARM_DESC(hard_cap_x1,
++	"Max freq cap for prime core X1 in kHz (0 = disabled)");
++
++unsigned int cpufreq_hard_cap_a78;
++module_param_named(hard_cap_a78, cpufreq_hard_cap_a78, uint, 0644);
++MODULE_PARM_DESC(hard_cap_a78,
++	"Max freq cap for gold cluster A78 in kHz (0 = disabled)");
++
++unsigned int cpufreq_hard_cap_a510;
++module_param_named(hard_cap_a510, cpufreq_hard_cap_a510, uint, 0644);
++MODULE_PARM_DESC(hard_cap_a510,
++	"Max freq cap for silver cluster A510 in kHz (0 = disabled)");
++
++static inline unsigned int cpufreq_cluster_cap(struct cpufreq_policy *policy)
++{
++	unsigned int hw = policy->cpuinfo.max_freq;
++
++	if (hw > 2600000)
++		return cpufreq_hard_cap_x1;
++	if (hw > 2000000)
++		return cpufreq_hard_cap_a78;
++	return cpufreq_hard_cap_a510;
++}
++
 +static inline unsigned int cpufreq_hard_cap_limit(struct cpufreq_policy *policy)
 +{
 +	unsigned int lim = policy->max;
++	unsigned int cap = cpufreq_hard_cap_max;
++	unsigned int ccap = cpufreq_cluster_cap(policy);
 +
-+	if (cpufreq_hard_cap_max && lim > cpufreq_hard_cap_max)
-+		lim = cpufreq_hard_cap_max;
++	if (ccap && (!cap || ccap < cap))
++		cap = ccap;
++
++	if (cap && lim > cap)
++		lim = cap;
 +
 +	return lim;
 +}
@@ -28,7 +66,7 @@
  /* Macros to iterate over CPU policies */
  #define for_each_suitable_policy(__policy, __active)			 \
  	list_for_each_entry(__policy, &cpufreq_policy_list, policy_list) \
-@@ -542,7 +563,8 @@
+@@ -542,7 +601,8 @@
  unsigned int cpufreq_driver_resolve_freq(struct cpufreq_policy *policy,
  					 unsigned int target_freq)
  {
@@ -38,7 +76,7 @@
  	policy->cached_target_freq = target_freq;
  
  	if (cpufreq_driver->target_index) {
-@@ -2099,7 +2121,8 @@
+@@ -2099,7 +2159,8 @@
  	unsigned int freq;
  	int cpu;
  
@@ -48,7 +86,7 @@
  	freq = cpufreq_driver->fast_switch(policy, target_freq);
  
  	if (!freq)
-@@ -2213,7 +2236,8 @@
+@@ -2213,7 +2274,8 @@
  		return -ENODEV;
  
  	/* Make sure that target_freq is within supported range */
@@ -58,15 +96,19 @@
  
  	pr_debug("target for CPU %u: %u kHz, relation %u, requested %u kHz\n",
  		 policy->cpu, target_freq, relation, old_target_freq);
-@@ -2482,6 +2506,12 @@
+@@ -2482,6 +2544,16 @@
  
  	policy->min = new_data.min;
  	policy->max = new_data.max;
 +
-+	if (cpufreq_hard_cap_max && policy->max > cpufreq_hard_cap_max) {
-+		policy->max = cpufreq_hard_cap_max;
-+		if (policy->min > policy->max)
-+			policy->min = policy->cpuinfo.min_freq;
++	{
++		unsigned int lim = cpufreq_hard_cap_limit(policy);
++
++		if (lim < policy->max) {
++			policy->max = lim;
++			if (policy->min > policy->max)
++				policy->min = policy->cpuinfo.min_freq;
++		}
 +	}
  	trace_cpu_frequency_limits(policy);
  
