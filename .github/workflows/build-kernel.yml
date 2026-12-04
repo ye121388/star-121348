@@ -118,6 +118,18 @@ jobs:
           done
           echo "剩余引用数: $(grep -c 'CMD_SUSFS_SET_SUS_PATH_UID_FILTER\|CMD_SUSFS_SET_PRIORITY_UID_FILTER' "$DISPATCH" || true)"
 
+          # 链接期缺失：SUSFS v2.1.0 没有这四个函数，注释掉调用点
+          KSROOT=$(readlink -f drivers/kernelsu)
+          TT="$KSROOT/manager/throne_tracker.c"
+          SP="$KSROOT/selinux/sepolicy.c"
+          echo "--- 处理链接缺失的 SUSFS API ---"
+          sed -i 's|^\([[:space:]]*\)susfs_parse_priority_app_strings();|\1/* compat: SUSFS v2.1.0 无此 API */|' "$TT"
+          sed -i 's|^\([[:space:]]*\)susfs_parse_sus_path_app_strings();|\1/* compat: SUSFS v2.1.0 无此 API */|' "$TT"
+          sed -i 's|^\([[:space:]]*\)susfs_add_sus_avd_allowed_by_type(.*$|\1/* compat: SUSFS v2.1.0 无此 API */|' "$SP"
+          sed -i 's|^\([[:space:]]*\)susfs_add_sus_type(.*$|\1/* compat: SUSFS v2.1.0 无此 API */|' "$SP"
+          echo "throne_tracker 残留调用: $(grep -c 'susfs_parse_priority_app_strings();\|susfs_parse_sus_path_app_strings();' "$TT" || true)"
+          echo "sepolicy 残留调用: $(grep -c 'susfs_add_sus_avd_allowed_by_type(\|susfs_add_sus_type(' "$SP" || true) (含 2 处 extern 声明，属正常)"
+
       - name: 应用限频补丁
         run: |
           set -e
@@ -173,12 +185,20 @@ jobs:
       - name: 编译内核
         run: |
           set -e
+          set -o pipefail
           export ARCH=arm64
           export SUBARCH=arm64
           export PATH=/usr/lib/llvm-14/bin:$PATH
           make -j$(nproc) O=out ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- KCFLAGS="-Wno-error" Image.gz 2>&1 | tee build.log
           echo "--- 产物 ---"
-          ls -lh out/arch/arm64/boot/ || true
+          ls -lh out/arch/arm64/boot/
+          if [ ! -f out/arch/arm64/boot/Image.gz ]; then
+            echo "!!!!! 编译失败：Image.gz 不存在 !!!!!"
+            echo "--- 日志中所有 error 行 ---"
+            grep -n "error:" build.log | head -40 || echo "日志里没有 error 行"
+            exit 1
+          fi
+          echo "Image.gz 生成成功，大小 $(stat -c %s out/arch/arm64/boot/Image.gz) 字节"
 
       - name: 上传产物
         if: always()
