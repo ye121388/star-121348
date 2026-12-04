@@ -1,0 +1,125 @@
+name: Build star kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      src_tag:
+        description: '源码所在 Release 的 tag；源码已在仓库里则填 none'
+        required: false
+        default: 'kernelsrc'
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: 准备源码
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.inputs.src_tag }}
+        run: |
+          set -e
+          if [ -f Makefile ] && [ -d arch/arm64 ] && [ -d drivers ]; then
+            echo "==> 源码已在仓库中，直接使用"
+          else
+            if [ "$TAG" = "none" ] || [ -z "$TAG" ]; then
+              echo "仓库里没有源码，也没有指定 Release tag"; exit 1
+            fi
+            echo "==> 从 Release $TAG 下载源码包"
+            gh release download "$TAG" --pattern "*.zip" --dir /tmp/src
+            ls -lh /tmp/src
+            mkdir -p /tmp/k
+            for f in /tmp/src/*.zip; do
+              python3 -c "import zipfile,sys;z=zipfile.ZipFile(sys.argv[1]);z.extractall(sys.argv[2]);print('条目',len(z.namelist()))" "$f" /tmp/k
+            done
+            SRC=""
+            for m in $(find /tmp/k -maxdepth 3 -name Makefile); do
+              if [ -d "$(dirname $m)/arch/arm64" ]; then SRC=$(dirname $m); break; fi
+            done
+            echo "源码根目录: $SRC"
+            [ -n "$SRC" ] || { echo "没找到内核源码根目录"; exit 1; }
+            cp -a "$SRC"/. "$GITHUB_WORKSPACE"/
+          fi
+          echo "--- 顶层文件 ---"
+          ls | head -40
+
+      - name: 修复解压丢失的执行权限
+        run: |
+          chmod +x scripts/* 2>/dev/null || true
+          chmod +x scripts/kconfig/* 2>/dev/null || true
+          find . -name "*.sh" -exec chmod +x {} + 2>/dev/null || true
+          chmod +x tools/* 2>/dev/null || true
+
+      - name: 补入 ReSukiSU 源码
+        run: |
+          set -e
+          KSUN=ReSukiSU
+          if [ ! -f "$KSUN/kernel/Makefile" ]; then
+            rm -rf "$KSUN"
+            git clone --depth=1 https://github.com/ReSukiSU/ReSukiSU.git "$KSUN"
+          fi
+          echo "--- KernelSU 目录 ---"
+          ls "$KSUN" | head -20
+          if [ -e drivers/kernelsu ] && [ ! -d drivers/kernelsu ]; then
+            rm -f drivers/kernelsu
+          fi
+          if [ ! -e drivers/kernelsu ]; then
+            ln -sfn ../"$KSUN" drivers/kernelsu
+          fi
+          ls -ld drivers/kernelsu
+
+      - name: 安装工具链
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang-14 lld-14 llvm-14 \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            build-essential bc bison flex libssl-dev libelf-dev cpio kmod rsync zip
+          clang --version | head -2
+          aarch64-linux-gnu-gcc --version | head -1
+
+      - name: 生成配置
+        run: |
+          set -e
+          export ARCH=arm64
+          export SUBARCH=arm64
+          DEFCONFIG=star_dsl_defconfig
+          if [ ! -f arch/arm64/configs/$DEFCONFIG ]; then
+            DEFCONFIG=$(ls arch/arm64/configs/ | grep -i star | head -1)
+          fi
+          echo "使用 defconfig: $DEFCONFIG"
+          make O=out ARCH=arm64 $DEFCONFIG
+          scripts/config --file out/.config --disable HEADERS_INSTALL
+          scripts/config --file out/.config --enable KSU
+          scripts/config --file out/.config --enable KSU_SUSFS || true
+          make O=out ARCH=arm64 olddefconfig
+          echo "--- 关键开关 ---"
+          grep -E "CONFIG_KSU|CONFIG_HEADERS_INSTALL|CONFIG_LOCALVERSION" out/.config | head -20
+
+      - name: 编译内核
+        run: |
+          set -e
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export PATH=/usr/lib/llvm-14/bin:$PATH
+          make -j$(nproc) O=out ARCH=arm64 \
+            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            Image.gz 2>&1 | tee build.log
+          echo "--- 产物 ---"
+          ls -lh out/arch/arm64/boot/
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: star-kernel-Image
+          path: |
+            out/arch/arm64/boot/Image.gz
+            out/arch/arm64/boot/Image
+            build.log
+          retention-days: 30
