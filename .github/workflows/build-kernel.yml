@@ -31,19 +31,27 @@ jobs:
             if [ "$TAG" = "none" ] || [ -z "$TAG" ]; then
               echo "仓库里没有源码，也没有指定 Release tag"; exit 1
             fi
-            echo "==> 从 Release $TAG 下载源码包"
-            gh release download "$TAG" --pattern "*.zip" --dir /tmp/src
+            echo "==> Release tag = [$TAG]"
+            API="https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}"
+            curl -sSL -H "Accept: application/vnd.github+json" -H "Authorization: Bearer ${GH_TOKEN}" "$API" -o /tmp/rel.json
+            echo "--- Release 信息 ---"
+            head -c 300 /tmp/rel.json; echo
+            python3 -c "import json;d=json.load(open('/tmp/rel.json'));print('tag=',d.get('tag_name'),'draft=',d.get('draft'),'资产数=',len(d.get('assets',[])));[print('  资产:',a['name'],a['size']) for a in d.get('assets',[])]"
+            echo "==> 下载 zip 资产"
+            mkdir -p /tmp/src
+            URL=$(python3 -c "import json;d=json.load(open('/tmp/rel.json'));A=[a for a in d.get('assets',[]) if a['name'].endswith('.zip') and 'android_kernel' in a['name']];A=A or [a for a in d.get('assets',[]) if a['name'].endswith('.zip')];A=sorted(A,key=lambda x:-x['size']);print(A[0]['browser_download_url'] if A else '')")
+            if [ -z "$URL" ]; then echo "Release 里没有 zip 资产"; exit 1; fi
+            echo "下载: $URL"
+            curl -L --retry 3 -o /tmp/src/src.zip "$URL"
             ls -lh /tmp/src
             mkdir -p /tmp/k
-            for f in /tmp/src/*.zip; do
-              python3 -c "import zipfile,sys;z=zipfile.ZipFile(sys.argv[1]);z.extractall(sys.argv[2]);print('条目',len(z.namelist()))" "$f" /tmp/k
-            done
+            python3 -c "import zipfile,sys;z=zipfile.ZipFile(sys.argv[1]);z.extractall(sys.argv[2]);print('条目',len(z.namelist()))" /tmp/src/src.zip /tmp/k
             SRC=""
-            for m in $(find /tmp/k -maxdepth 3 -name Makefile); do
+            for m in $(find /tmp/k -maxdepth 4 -name Makefile); do
               if [ -d "$(dirname $m)/arch/arm64" ]; then SRC=$(dirname $m); break; fi
             done
             echo "源码根目录: $SRC"
-            [ -n "$SRC" ] || { echo "没找到内核源码根目录"; exit 1; }
+            if [ -z "$SRC" ]; then echo "没找到内核源码根目录"; exit 1; fi
             cp -a "$SRC"/. "$GITHUB_WORKSPACE"/
           fi
           echo "--- 顶层文件 ---"
@@ -60,26 +68,64 @@ jobs:
         run: |
           set -e
           KSUN=ReSukiSU
-          if [ ! -f "$KSUN/kernel/Makefile" ]; then
+          if [ ! -f "$KSUN/kernel/Kconfig" ]; then
             rm -rf "$KSUN"
             git clone --depth=1 https://github.com/ReSukiSU/ReSukiSU.git "$KSUN"
           fi
-          echo "--- KernelSU 目录 ---"
-          ls "$KSUN" | head -20
-          if [ -e drivers/kernelsu ] && [ ! -d drivers/kernelsu ]; then
-            rm -f drivers/kernelsu
-          fi
-          if [ ! -e drivers/kernelsu ]; then
-            ln -sfn ../"$KSUN" drivers/kernelsu
-          fi
+          echo "--- ReSukiSU kernel 目录 ---"
+          ls "$KSUN/kernel" | head -20
+
+          # 关键：必须软链到 kernel 子目录，Kconfig 在那里，不在仓库根
+          rm -rf drivers/kernelsu
+          ln -sfn ../"$KSUN"/kernel drivers/kernelsu
+          echo "--- 软链结果 ---"
           ls -ld drivers/kernelsu
+          ls drivers/kernelsu/Kconfig drivers/kernelsu/Kbuild
+
+          if [ ! -f drivers/kernelsu/Kconfig ]; then
+            echo "drivers/kernelsu/Kconfig 仍然找不到"
+            exit 1
+          fi
+
+          # 确保 drivers/Makefile 与 drivers/Kconfig 已挂载
+          if ! grep -q "kernelsu" drivers/Makefile; then
+            printf 'obj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+            echo "已向 drivers/Makefile 追加 kernelsu 条目"
+          fi
+          if ! grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig; then
+            sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+            echo "已向 drivers/Kconfig 追加 source 条目"
+          fi
+          echo "--- 挂载确认 ---"
+          grep -n "kernelsu" drivers/Makefile drivers/Kconfig
+
+      - name: 应用限频补丁
+        run: |
+          set -e
+          PATCH=$(ls 0001-*hard-cap*.patch 2>/dev/null | head -1 || true)
+          if [ -z "$PATCH" ]; then
+            echo "仓库里没有 0001-*hard-cap*.patch，编出来的是原版内核，限频不会生效"
+            exit 1
+          fi
+          echo "使用补丁: $PATCH"
+          if git apply --check "$PATCH" 2>/dev/null; then
+            git apply "$PATCH"
+            echo "git apply 成功"
+          elif patch -p1 --dry-run < "$PATCH" >/dev/null 2>&1; then
+            patch -p1 < "$PATCH"
+            echo "patch 成功"
+          else
+            echo "补丁打不上，源码版本可能不匹配"
+            git apply --check "$PATCH" || true
+            exit 1
+          fi
+          echo "--- 确认补丁已进入源码 ---"
+          grep -n "hard_cap_max" drivers/cpufreq/cpufreq.c | head
 
       - name: 安装工具链
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq clang-14 lld-14 llvm-14 \
-            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
-            build-essential bc bison flex libssl-dev libelf-dev cpio kmod rsync zip
+          sudo apt-get install -y -qq clang-14 lld-14 llvm-14 gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu build-essential bc bison flex libssl-dev libelf-dev cpio kmod rsync zip
           clang --version | head -2
           aarch64-linux-gnu-gcc --version | head -1
 
@@ -107,10 +153,7 @@ jobs:
           export ARCH=arm64
           export SUBARCH=arm64
           export PATH=/usr/lib/llvm-14/bin:$PATH
-          make -j$(nproc) O=out ARCH=arm64 \
-            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE=aarch64-linux-gnu- \
-            Image.gz 2>&1 | tee build.log
+          make -j$(nproc) O=out ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- Image.gz 2>&1 | tee build.log
           echo "--- 产物 ---"
           ls -lh out/arch/arm64/boot/
 
